@@ -1,400 +1,432 @@
+
 #!/usr/bin/env python3
-"""
-Generate a Mermaid flowchart of enabled Zabbix trigger actions:
-    action block (name + bulleted conditions) --> endpoint (media + recipients)
-
-Usage:
-    export ZABBIX_TOKEN=...
-    python3 zabbix_actions_mermaid.py                # wide overview (TD)
-    python3 zabbix_actions_mermaid.py --dir LR       # tall layout
-    python3 zabbix_actions_mermaid.py --width 400    # narrower blocks
-    python3 zabbix_actions_mermaid.py --merge        # merge same field+operator onto one bullet
-"""
-
-import argparse
-import os
-import re
 
 from pyzabbix import ZabbixAPI
 
-CONDITION_TYPES = {
-    "0": "Host group",
-    "1": "Host",
-    "2": "Trigger",
-    "3": "Event name",
-    "4": "Trigger severity",
-    "6": "Time period",
-    "13": "Host template",
-    "16": "Problem suppressed",
-    "25": "Event tag",
-    "26": "Event tag value",
-}
+# from utility.configs import (
+#     VNK_CUSTOMERZABBIX_URL,
+#     VNK_CUSTOMERZABBIX_TOKEN,
+#     ME_CUSTOMERZABBIX_URL,
+#     ME_CUSTOMERZABBIX_TOKEN,
+#     JIRA_TICKET_KEY,
+#     JIRA_ABRI_VMNAME,
+#     JIRA_ABRI_URL,
+#     JIRA_ABRI_ACTION,
+#)
+#from utility.log.logger import get_logger
 
-OPERATORS = {
-    "0": "equals",
-    "1": "does not equal",
-    "2": "contains",
-    "3": "does not contain",
-    "4": "in",
-    "5": "is greater than or equals",
-    "6": "is less than or equals",
-    "7": "not in",
-    "8": "matches",
-    "9": "does not match",
-    "10": "Yes",
-    "11": "No",
-}
+VNK_CUSTOMERZABBIX_URL="https://vnk-customerzabbix.abramad.com"
+VNK_CUSTOMERZABBIX_TOKEN="xyz"
+ME_CUSTOMERZABBIX_URL="https://me-customerzabbix.abramad.com"
+ME_CUSTOMERZABBIX_TOKEN="38ba6687b00dbe82bd5132ca3ffb7f4d8039aa5a3c85570914e0db8e97adeeb9"
+JIRA_TICKET_KEY='SVC-XYZ'
+JIRA_ABRI_VMNAME='VRA-XYZ'
+JIRA_ABRI_URL='https://xyz.rahkaran.ir/'
+JIRA_ABRI_ACTION='DeleteMachine'
+#ConnectMachine DisconnectMachine DeleteMachine
+#logger = get_logger("utility.zabbix.orchestrator")
 
-SEVERITIES = {
-    "0": "Not classified",
-    "1": "Information",
-    "2": "Warning",
-    "3": "Average",
-    "4": "High",
-    "5": "Disaster",
-}
 
-EVALTYPES = {
-    "0": "And/Or",
-    "1": "And",
-    "2": "Or",
-}
+# =====================================================================
+# ZABBIX CONFIGURATION
+# =====================================================================
 
-BULLET = "•"
-
-# Media type colours: (fill, stroke, text). Matched by keyword in the media name.
-MEDIA_COLORS = [
-    ("email",      ("#dbeafe", "#2563eb", "#1e3a8a")),
-    ("sms",        ("#ffedd5", "#ea580c", "#7c2d12")),
-    ("mattermost", ("#dcfce7", "#16a34a", "#14532d")),
-    ("all media",  ("#e5e7eb", "#6b7280", "#111827")),
+ZBX_TPL_LIST = [
+    "Rahkaran-Abri-Tpl"
 ]
-FALLBACK_COLORS = [
-    ("#fae8ff", "#c026d3", "#701a75"),
-    ("#fef9c3", "#ca8a04", "#713f12"),
-    ("#cffafe", "#0891b2", "#164e63"),
-    ("#fee2e2", "#dc2626", "#7f1d1d"),
+
+ZBX_HGRP_LIST = [
+    "Rahkaran-Abri-Grp",
+    "Support_Team"
+]
+
+ZBX_TAG_LIST = [
+    {"tag": "Note", "value": ""},
+    {"tag": "Owner", "value": "Support_Team"},
+    {"tag": "__zbx_jira", "value": "1"},
+]
+
+ZBX_MACRO_LIST = [
+    {"macro": "{$HOST.URL}", "value": JIRA_ABRI_URL}
 ]
 
 
-# --------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------
+# =====================================================================
+# HELPER FUNCTIONS
+# =====================================================================
 
-def escape(text):
-    """Escape text for Mermaid labels (uses Mermaid's #entity; syntax)."""
-    return (
-        str(text)
-        .replace("&", "#amp;")
-        .replace('"', "#quot;")
-        .replace("<", "#lt;")
-        .replace(">", "#gt;")
+def get_single_host(zapi, hostname, url):
+    """Find exactly one host by its technical name."""
+
+    hosts = zapi.host.get(
+        filter={"host": hostname},
+        output=["hostid", "host", "name", "status"]
     )
 
-
-# --------------------------------------------------------------------------
-# Zabbix API
-# --------------------------------------------------------------------------
-
-def get_actions(zapi):
-    return zapi.action.get(
-        output=["actionid", "name", "status", "eventsource"],
-        filter={"eventsource": 0, "status": 0},  # enabled trigger actions
-        selectFilter="extend",
-        selectOperations="extend",
-        sortfield="name",
-    )
-
-
-def build_lookup_tables(zapi, actions):
-    """Resolve IDs used by conditions/operations into human-readable names."""
-    ids = {k: set() for k in
-           ("hostgroups", "hosts", "triggers", "templates",
-            "users", "usergroups", "mediatypes")}
-
-    cond_map = {"0": "hostgroups", "1": "hosts", "2": "triggers", "13": "templates"}
-
-    for action in actions:
-        for c in action.get("filter", {}).get("conditions", []):
-            key = cond_map.get(str(c["conditiontype"]))
-            if key:
-                ids[key].add(str(c.get("value", "")))
-
-        for op in action.get("operations", []):
-            for u in op.get("opmessage_usr", []):
-                ids["users"].add(str(u["userid"]))
-            for g in op.get("opmessage_grp", []):
-                ids["usergroups"].add(str(g["usrgrpid"]))
-            mt = str(op.get("opmessage", {}).get("mediatypeid", "0"))
-            if mt != "0":
-                ids["mediatypes"].add(mt)
-
-    lookups = {k: {} for k in ids}
-
-    if ids["hostgroups"]:
-        r = zapi.hostgroup.get(groupids=list(ids["hostgroups"]), output=["groupid", "name"])
-        lookups["hostgroups"] = {x["groupid"]: x["name"] for x in r}
-
-    if ids["hosts"]:
-        r = zapi.host.get(hostids=list(ids["hosts"]), output=["hostid", "name"])
-        lookups["hosts"] = {x["hostid"]: x["name"] for x in r}
-
-    if ids["triggers"]:
-        r = zapi.trigger.get(triggerids=list(ids["triggers"]), output=["triggerid", "description"])
-        lookups["triggers"] = {x["triggerid"]: x["description"] for x in r}
-
-    if ids["templates"]:
-        r = zapi.template.get(templateids=list(ids["templates"]), output=["templateid", "name"])
-        lookups["templates"] = {x["templateid"]: x["name"] for x in r}
-
-    if ids["users"]:
-        r = zapi.user.get(userids=list(ids["users"]),
-                          output=["userid", "username", "name", "surname"])
-        for x in r:
-            full = f'{x.get("name", "")} {x.get("surname", "")}'.strip()
-            lookups["users"][x["userid"]] = x["username"] + (f" ({full})" if full else "")
-
-    if ids["usergroups"]:
-        r = zapi.usergroup.get(usrgrpids=list(ids["usergroups"]), output=["usrgrpid", "name"])
-        lookups["usergroups"] = {x["usrgrpid"]: x["name"] for x in r}
-
-    if ids["mediatypes"]:
-        r = zapi.mediatype.get(mediatypeids=list(ids["mediatypes"]), output=["mediatypeid", "name"])
-        lookups["mediatypes"] = {x["mediatypeid"]: x["name"] for x in r}
-
-    return lookups
-
-
-# --------------------------------------------------------------------------
-# Conditions
-# --------------------------------------------------------------------------
-
-def resolve_parts(condition, lookups):
-    """Return (field name, operator text, resolved value) for one condition."""
-    ctype = str(condition["conditiontype"])
-    op = OPERATORS.get(str(condition["operator"]), f'operator {condition["operator"]}')
-    value = str(condition.get("value", ""))
-
-    if ctype == "0":
-        value = lookups["hostgroups"].get(value, value)
-    elif ctype == "1":
-        value = lookups["hosts"].get(value, value)
-    elif ctype == "2":
-        value = lookups["triggers"].get(value, value)
-    elif ctype == "13":
-        value = lookups["templates"].get(value, value)
-    elif ctype == "4":
-        value = SEVERITIES.get(value, value)
-
-    name = CONDITION_TYPES.get(ctype, f"Condition {ctype}")
-    if ctype == "26":
-        name = f'Event tag {condition.get("value2", "")}'
-    return name, op, value
-
-
-def format_conditions(conditions, lookups, evaltype, merge=False):
-    """
-    Return a list of bullet lines (already escaped, HTML-ready).
-    Default: one bullet per condition.
-    merge=True: same field + operator share one bullet ("A · B").
-    Custom-formula actions always get one bullet per condition, prefixed with
-    their formula id ([A], [B], ...), so the formula stays readable.
-    """
-    if evaltype == "3":
-        out = []
-        for c in conditions:
-            name, op, value = resolve_parts(c, lookups)
-            out.append(
-                f'{BULLET} [{escape(c.get("formulaid", ""))}] '
-                f"<b>{escape(name)}</b> {escape(op)} {escape(value)}"
-            )
-        return out
-
-    if not merge:
-        out = []
-        for c in conditions:
-            name, op, value = resolve_parts(c, lookups)
-            out.append(f"{BULLET} <b>{escape(name)}</b> {escape(op)} {escape(value)}")
-        return out
-
-    grouped = {}  # (name, op) -> [values]
-    for c in conditions:
-        name, op, value = resolve_parts(c, lookups)
-        grouped.setdefault((name, op), []).append(value)
-
-    out = []
-    for (name, op), values in grouped.items():
-        if len(values) == 1:
-            out.append(f"{BULLET} <b>{escape(name)}</b> {escape(op)} {escape(values[0])}")
-        else:
-            out.append(
-                f"{BULLET} <b>{escape(name)}</b> {escape(op)}: "
-                + " · ".join(escape(v) for v in values)
-            )
-    return out
-
-
-# --------------------------------------------------------------------------
-# Mermaid
-# --------------------------------------------------------------------------
-
-def media_style(media_name, fallback_state):
-    """Return (css_class, (fill, stroke, text)) for a media type."""
-    lower = media_name.lower()
-    for keyword, colors in MEDIA_COLORS:
-        if keyword in lower:
-            return "m_" + re.sub(r"[^a-zA-Z0-9]", "_", keyword), colors
-
-    cls = "m_" + re.sub(r"[^a-zA-Z0-9]", "_", media_name)
-    if cls not in fallback_state:
-        fallback_state[cls] = FALLBACK_COLORS[len(fallback_state) % len(FALLBACK_COLORS)]
-    return cls, fallback_state[cls]
-
-def add_row_links(lines, ids, per_row):
-    """Invisible links between rows so Mermaid wraps nodes into rows of `per_row`."""
-    rows = [ids[i:i + per_row] for i in range(0, len(ids), per_row)]
-    for upper, lower in zip(rows, rows[1:]):
-        for a, b in zip(upper, lower):
-            lines.append(f"    {a} ~~~ {b}")
-
-def generate_mermaid(actions, lookups, direction="TD", width=520, merge=False, per_row=0, elk=False):
-    lines = ["---", "config:"]
-    if elk:
-        lines.append("  layout: elk")
-    lines += [
-        "  flowchart:",
-        f"    wrappingWidth: {width}",
-        "    nodeSpacing: 30",
-        "    rankSpacing: 80",
-        "---",
-        f"flowchart {direction}",
-        "",
-    ]
-
-    action_ids = []
-
-    endpoints = {}       # (media_name, recipients tuple) -> node id
-    used_styles = {}     # css class -> colors
-    fallback_state = {}
-
-    for action in actions:
-        action_id = f'action_{action["actionid"]}'
-        action_ids.append(action_id)
-
-        flt = action.get("filter", {})
-        conditions = flt.get("conditions", [])
-        evaltype = str(flt.get("evaltype", "0"))
-
-        # ---- one block: heading + bulleted conditions ----
-        label = f'<div style="text-align:left"><b>{escape(action["name"])}</b>'
-
-        if conditions:
-            label += "<br/>" + "─" * 12 + "<br/>"
-            label += "<br/>".join(format_conditions(conditions, lookups, evaltype, merge))
-
-            if evaltype == "3":
-                label += f'<br/><i>Formula: {escape(flt.get("formula", ""))}</i>'
-            elif len(conditions) > 1:
-                label += f"<br/><i>Match: {EVALTYPES.get(evaltype, evaltype)}</i>"
-        else:
-            label += "<br/><i>No conditions (all problems)</i>"
-
-        label += "</div>"
-        lines.append(f'    {action_id}["{label}"]:::action')
-
-        # ---- operations -> endpoint nodes ----
-        for op in action.get("operations", []):
-            if str(op.get("operationtype")) != "0":  # 0 = send message
-                continue
-
-            mt = str(op.get("opmessage", {}).get("mediatypeid", "0"))
-            media_name = "All media" if mt == "0" else lookups["mediatypes"].get(mt, f"Media {mt}")
-
-            recipients = []
-            for g in op.get("opmessage_grp", []):
-                gid = str(g["usrgrpid"])
-                recipients.append("Group: " + lookups["usergroups"].get(gid, gid))
-            for u in op.get("opmessage_usr", []):
-                uid = str(u["userid"])
-                recipients.append(lookups["users"].get(uid, f"User {uid}"))
-
-            key = (media_name, tuple(sorted(recipients)))
-            if key not in endpoints:
-                node_id = f"endpoint_{len(endpoints) + 1}"
-                endpoints[key] = node_id
-
-                cls, colors = media_style(media_name, fallback_state)
-                used_styles[cls] = colors
-
-                ep_label = f'<div style="text-align:left"><b>{escape(media_name)}</b><br/>'
-                if key[1]:
-                    ep_label += "<br/>".join(f"{BULLET} {escape(r)}" for r in key[1])
-                else:
-                    ep_label += "<i>no recipients</i>"
-                ep_label += "</div>"
-                lines.append(f'    {node_id}(["{ep_label}"]):::{cls}')
-
-            lines.append(f"    {action_id} --> {endpoints[key]}")
-
-        lines.append("")
-
-    if per_row:
-        add_row_links(lines, action_ids, per_row)
-        add_row_links(lines, list(endpoints.values()), per_row)
-        lines.append("")
-
-    # ---- styles ----
-    lines.append(
-        "    classDef action fill:#f8fafc,stroke:#334155,"
-        "stroke-width:1.5px,color:#0f172a"
-    )
-    for cls, (fill, stroke, text) in used_styles.items():
-        lines.append(
-            f"    classDef {cls} fill:{fill},stroke:{stroke},"
-            f"stroke-width:2px,color:{text}"
+    if len(hosts) != 1:
+        raise RuntimeError(
+            f"Expected exactly one host '{hostname}', "
+            f"found {len(hosts)} on {url}"
         )
 
-    return "\n".join(lines)
+    return hosts[0]
 
 
-# --------------------------------------------------------------------------
-# Main
-# --------------------------------------------------------------------------
+def get_template_ids(zapi, template_list):
+    """Resolve template names to Zabbix template IDs."""
 
-def main():
-    parser = argparse.ArgumentParser(description="Zabbix trigger actions -> Mermaid flowchart")
-    parser.add_argument("--dir", default="TD", choices=["TD", "TB", "LR", "RL", "BT"],
-                        help="flowchart direction (TD = wide overview, LR = tall)")
-    parser.add_argument("--width", type=int, default=520,
-                        help="node wrapping width in px (default 520)")
-    parser.add_argument("--merge", action="store_true",
-                        help="merge conditions with the same field and operator onto one bullet")
-    parser.add_argument("--out", default="zabbix-actions.mmd", help="output file")
-    parser.add_argument("--per-row", type=int, default=0,
-                        help="wrap actions (and endpoints) into rows of N nodes")
-    parser.add_argument("--elk", action="store_true",
-                        help="use the ELK layout engine (better edge routing)")
-    args = parser.parse_args()
+    template_ids = []
 
-    url = os.environ.get("ZABBIX_URL", "https://vnk-customerzabbix.abramad.com")
-    token = "26cb6260aaf2eef8eaeccaf2343df1c9c12987143b63b4c78415318b0a884cf8" #os.environ["ZABBIX_TOKEN"]  # export ZABBIX_TOKEN=... instead of hardcoding
+    for template_name in template_list:
+        templates = zapi.template.get(
+            filter={"host": template_name},
+            output=["templateid", "host"]
+        )
 
-    zapi = ZabbixAPI(url)
-    zapi.login(api_token=token)
+        if len(templates) != 1:
+            raise RuntimeError(
+                f"Expected exactly one template '{template_name}', "
+                f"found {len(templates)}."
+            )
 
-    actions = get_actions(zapi)
-    lookups = build_lookup_tables(zapi, actions)
-    mermaid = generate_mermaid(
-        actions, lookups,
-        direction=args.dir, width=args.width, merge=args.merge,
-        per_row=args.per_row, elk=args.elk,
+        template_ids.append({
+            "templateid": templates[0]["templateid"]
+        })
+
+    return template_ids
+
+
+def get_host_group_ids(zapi, host_group_list):
+    """Resolve host group names to Zabbix host group IDs."""
+
+    host_group_ids = []
+
+    for group_name in host_group_list:
+        groups = zapi.hostgroup.get(
+            filter={"name": group_name},
+            output=["groupid", "name"]
+        )
+
+        if len(groups) != 1:
+            raise RuntimeError(
+                f"Expected exactly one host group '{group_name}', "
+                f"found {len(groups)}."
+            )
+
+        host_group_ids.append({
+            "groupid": groups[0]["groupid"]
+        })
+
+    return host_group_ids
+
+
+# =====================================================================
+# HOST CREATION
+# =====================================================================
+
+def zabbix_node_adder(
+    zapi,
+    url,
+    hostname,
+    template_list,
+    host_group_list,
+    tag_list,
+    macro_list
+):
+    """Create a Zabbix host with templates, groups, tags and macros."""
+
+    # Prevent duplicate host creation
+    existing_hosts = zapi.host.get(
+        filter={"host": hostname},
+        output=["hostid", "host", "name"]
     )
 
-    with open(args.out, "w", encoding="utf-8") as f:
-        f.write(mermaid)
+    if existing_hosts:
+        raise RuntimeError(
+            f"Host '{hostname}' already exists on {url}. "
+            f"Host ID: {existing_hosts[0]['hostid']}"
+        )
 
-    print(mermaid)
+    # Resolve templates and host groups
+    templates = get_template_ids(zapi, template_list)
+    groups = get_host_group_ids(zapi, host_group_list)
 
+    # Create host
+    result = zapi.host.create({
+        "host": hostname,
+        "name": hostname,
+        "description": JIRA_TICKET_KEY,
+        "groups": groups,
+        "templates": templates,
+        "tags": tag_list,
+        "macros": macro_list,
+    })
+
+    host_id = result["hostids"][0]
+
+    # logger.info(
+    #     f"Created host '{hostname}' with ID {host_id}",
+    #     extra={
+    #         "issue": JIRA_TICKET_KEY,
+    #         "server": url
+    #     }
+    # )
+
+    print(
+        f"Created host '{hostname}' with ID {host_id}\n"
+        f"Server: {url}"
+    )
+
+    return result
+
+
+# =====================================================================
+# HOST OPERATIONS
+# =====================================================================
+
+def zabbix_node_action(zapi, url, hostname, host, action):
+    """Enable, disable or delete a Zabbix host."""
+
+    host_id = host["hostid"]
+
+    actions = {
+        "ConnectMachine": {
+            "status": 0,
+            "description": "Enabled"
+        },
+        "DisconnectMachine": {
+            "status": 1,
+            "description": "Disabled"
+        }
+    }
+
+    if action == "DeleteMachine":
+
+        result = zapi.host.delete(host_id)
+        description = "Deleted"
+
+    elif action in actions:
+
+        target_status = actions[action]["status"]
+        description = actions[action]["description"]
+
+        # Avoid unnecessary API calls if already in desired state
+        if int(host["status"]) == target_status:
+            message = (
+                f"Host '{hostname}' is already {description.lower()}"
+            )
+
+            # logger.info(
+            #     message,
+            #     extra={
+            #         "issue": JIRA_TICKET_KEY,
+            #         "server": url
+            #     }
+            # )
+
+            print(f"{message}\nServer: {url}")
+
+            return {
+                "hostids": [host_id],
+                "already_in_state": True
+            }
+
+        result = zapi.host.update({
+            "hostid": host_id,
+            "status": target_status
+        })
+
+    else:
+        raise ValueError(f"Unsupported action: {action}")
+
+    message = f"{description} host '{hostname}'"
+
+    # logger.info(
+    #     message,
+    #     extra={
+    #         "issue": JIRA_TICKET_KEY,
+    #         "server": url
+    #     }
+    # )
+
+    print(f"{message}\nServer: {url}")
+
+    return result
+
+
+# =====================================================================
+# ZABBIX ORCHESTRATOR
+# =====================================================================
+
+def zabbix_orchestrator(url, token, hostname, action):
+    """Connect to Zabbix and execute the requested host operation."""
+
+    try:
+        # Connect to Zabbix API
+        zapi = ZabbixAPI(url)
+
+        zapi.session.headers.update({
+            "Authorization": f"Bearer {token}"
+        })
+
+        # Create host
+        if action == "CreateMachine":
+
+            return zabbix_node_adder(
+                zapi=zapi,
+                url=url,
+                hostname=hostname,
+                template_list=ZBX_TPL_LIST,
+                host_group_list=ZBX_HGRP_LIST,
+                tag_list=ZBX_TAG_LIST,
+                macro_list=ZBX_MACRO_LIST
+            )
+
+        # Validate action
+        if action not in [
+            "ConnectMachine",
+            "DisconnectMachine",
+            "DeleteMachine"
+        ]:
+            raise ValueError(f"Unsupported action: {action}")
+
+        # Find host
+        host = get_single_host(zapi, hostname, url)
+
+        # Execute operation
+        return zabbix_node_action(
+            zapi=zapi,
+            url=url,
+            hostname=hostname,
+            host=host,
+            action=action
+        )
+
+    except Exception:
+        # logger.exception(
+        #     f"zabbix_orchestrator() failed for host '{hostname}'",
+        #     extra={
+        #         "issue": JIRA_TICKET_KEY,
+        #         "server": url
+        #     }
+        # )
+
+        # Propagate the original exception
+        raise
+
+
+# =====================================================================
+# MAIN EXECUTION
+# =====================================================================
+
+def main():
+
+    action = (JIRA_ABRI_ACTION or "").strip()
+    hostname = (JIRA_ABRI_VMNAME or "").strip()
+
+    if not hostname:
+        raise ValueError("JIRA_ABRI_VMNAME cannot be empty.")
+
+    if action not in [
+        "CreateMachine",
+        "ConnectMachine",
+        "DisconnectMachine",
+        "DeleteMachine"
+    ]:
+        raise ValueError(f"Unsupported JIRA action: {action}")
+
+    # Normalize hostname for each Zabbix environment
+    me_hostname = hostname.lower() # ME-CustomerZabbix URL
+    vnk_hostname = hostname.upper() # VNK-CustomerZabbix OS
+
+    # Handle host group exceptions
+    host_group_list = list(ZBX_HGRP_LIST)
+
+    if hostname.lower().startswith("vra-"):
+        host_group_list.append("VRA")
+
+    elif hostname.lower().startswith("vrf-"):
+        host_group_list.append("VRF")
+
+    # Create operation: URL Zabbix only
+    if action == "CreateMachine":
+
+        zabbix_orchestrator(
+            url=ME_CUSTOMERZABBIX_URL,
+            token=ME_CUSTOMERZABBIX_TOKEN,
+            hostname=me_hostname,
+            action=action
+        )
+
+        return
+
+    # Other operations: ME and VNK Zabbix
+    targets = [
+        {
+            "url": ME_CUSTOMERZABBIX_URL,
+            "token": ME_CUSTOMERZABBIX_TOKEN,
+            "hostname": me_hostname
+        },
+        {
+            "url": VNK_CUSTOMERZABBIX_URL,
+            "token": VNK_CUSTOMERZABBIX_TOKEN,
+            "hostname": vnk_hostname
+        }
+    ]
+
+    failures = []
+
+    for target in targets:
+
+        try:
+            zabbix_orchestrator(
+                url=target["url"],
+                token=target["token"],
+                hostname=target["hostname"],
+                action=action
+            )
+
+        except Exception as err:
+
+            failures.append(
+                f"{target['hostname']} ({target['url']}): {err}"
+            )
+
+            # Continue to the next Zabbix server
+            continue
+
+    # Report partial or complete failure
+    if failures:
+        raise RuntimeError(
+            "Zabbix operation failed on one or more servers:\n"
+            + "\n".join(failures)
+        )
+
+
+# =====================================================================
+# ENTRY POINT
+# =====================================================================
 
 if __name__ == "__main__":
-    main()
+
+    try:
+        main()
+
+        # logger.info(
+        #     f"Zabbix operation '{JIRA_ABRI_ACTION}' completed successfully",
+        #     extra={
+        #         "issue": JIRA_TICKET_KEY
+        #     }
+        # )
+
+    except Exception as err:
+
+        # logger.exception(
+        #     "Zabbix orchestrator failed",
+        #     extra={
+        #         "issue": JIRA_TICKET_KEY,
+        #         "error": err
+        #     }
+        # )
+
+        raise
