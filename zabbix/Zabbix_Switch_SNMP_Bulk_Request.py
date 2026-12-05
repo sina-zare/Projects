@@ -7,7 +7,7 @@ import logging
 # ================= CONFIGURATION =================
 
 ZABBIX_URL = "https://vnk-zabbix.abramad.com"
-ZABBIX_TOKEN = "xyz"
+ZABBIX_TOKEN = "1dd386a2d848a8345a8939968817c4ae0f1d1db4e3645b927747bbda2473692b"
 
 HOST_GROUP = "ILO"
 
@@ -40,7 +40,7 @@ EXCLUDED_HOSTS = [
 
 
 # False = Disable combined requests
-COMBINE_REQUESTS = False
+COMBINE_REQUESTS = True
 
 # Maximum number of hosts with changes
 CHUNK = 20
@@ -93,8 +93,8 @@ for host in hosts:
 
     is_excluded = hostname in EXCLUDED_HOSTS
 
-    # Excluded hosts must always have bulk enabled
-    target_bulk = 1 if is_excluded else desired_bulk
+    # Excluded hosts must always have bulk disabled
+    target_bulk = 0 if is_excluded else desired_bulk
 
     snmp_interfaces = [
         interface
